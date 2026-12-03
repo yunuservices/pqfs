@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Multi-stage build for pqfs.
-FROM rust:1.99-bookworm AS builder
+FROM rust:1.100.1-trixie AS builder
 
 WORKDIR /usr/src/pqfs
 COPY Cargo.toml Cargo.lock ./
@@ -8,7 +8,7 @@ COPY src ./src
 
 RUN cargo build --release
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     fuse3 \
