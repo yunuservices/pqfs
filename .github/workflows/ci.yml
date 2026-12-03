@@ -77,3 +77,16 @@ jobs:
 
       - name: Run cargo test
         run: cargo test --all-targets --no-default-features --features ${{ matrix.features }}
+
+  docker:
+    name: Docker Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Build image
+        run: docker compose build smoke-test
+
+      - name: Run smoke test
+        run: docker compose --profile test run --rm smoke-test
