@@ -48,11 +48,9 @@ impl Crypto {
             slots: vec![slot],
             mac: [0u8; MAC_LEN],
         };
-        seal_header(&mut header, master_key.as_slice())?;
+        write_header(backend, &mut header, master_key.as_slice())?;
 
-        let this = Self::from_master_key(master_key.as_slice(), header)?;
-        this.save(backend)?;
-        Ok(this)
+        Self::from_master_key(master_key.as_slice())
     }
 
     #[cfg(test)]
@@ -67,20 +65,8 @@ impl Crypto {
     }
 
     pub(crate) fn unlock(backend: &Path, credential: Unlock<'_>) -> Result<Self> {
-        let header = read_header(backend)?;
-        let master_key = open_master_key(&header, &credential)?;
-        verify_header_mac(
-            derive_header_mac_key(master_key.as_slice())?.as_slice(),
-            &header,
-        )?;
-        Self::from_master_key(master_key.as_slice(), header)
-    }
-
-    pub(crate) fn save(&self, backend: &Path) -> Result<()> {
-        let header_path = backend.join(Self::HEADER_FILE);
-        let data = bincode::serialize(&self.header)?;
-        fs::write(&header_path, data)?;
-        Ok(())
+        let (_, master_key) = open(backend, &credential)?;
+        Self::from_master_key(master_key.as_slice())
     }
 }
 
@@ -109,7 +95,17 @@ pub(crate) fn read_header(backend: &Path) -> Result<VolumeHeader> {
     Ok(header)
 }
 
-pub(crate) fn open_master_key(header: &VolumeHeader, credential: &Unlock<'_>) -> Result<SecretKey> {
+pub(crate) fn open(backend: &Path, credential: &Unlock<'_>) -> Result<(VolumeHeader, SecretKey)> {
+    let header = read_header(backend)?;
+    let master_key = open_master_key(&header, credential)?;
+    verify_header_mac(
+        derive_header_mac_key(master_key.as_slice())?.as_slice(),
+        &header,
+    )?;
+    Ok((header, master_key))
+}
+
+fn open_master_key(header: &VolumeHeader, credential: &Unlock<'_>) -> Result<SecretKey> {
     for slot in &header.slots {
         if let Some(master_key) = try_slot(header, slot, credential)? {
             return Ok(master_key);
@@ -192,6 +188,7 @@ pub(crate) fn password_slot(
 
 pub(crate) const REKEY_MARKER: &str = "pqfs.rekey";
 pub(crate) const HEADER_STAGING: &str = "pqfs.header.new";
+pub(crate) const HEADER_TMP: &str = "pqfs.header.tmp";
 pub(crate) const INDEX_STAGING: &str = "pqfs.index.new";
 
 fn sync_dir(backend: &Path) -> Result<()> {
@@ -256,7 +253,7 @@ pub(crate) fn write_header(
 ) -> Result<()> {
     seal_header(header, master_key)?;
     let path = backend.join(Crypto::HEADER_FILE);
-    let tmp = path.with_extension("tmp");
+    let tmp = backend.join(HEADER_TMP);
     let data = bincode::serialize(header)?;
 
     let mut file =
@@ -297,10 +294,11 @@ mod tests {
     #[test]
     fn init_creates_a_single_password_slot() {
         let dir = tempfile::tempdir().unwrap();
-        let crypto = volume(dir.path());
-        assert_eq!(crypto.header.version, HEADER_VERSION);
-        assert_eq!(crypto.header.slots.len(), 1);
-        assert_eq!(crypto.header.slots[0].kind(), "password");
+        let _ = volume(dir.path());
+        let header = read_header(dir.path()).unwrap();
+        assert_eq!(header.version, HEADER_VERSION);
+        assert_eq!(header.slots.len(), 1);
+        assert_eq!(header.slots[0].kind(), "password");
     }
 
     #[test]
@@ -394,9 +392,9 @@ mod tests {
     #[test]
     fn load_rejects_a_tampered_slot_list() {
         let dir = tempfile::tempdir().unwrap();
-        let crypto = volume(dir.path());
+        let _ = volume(dir.path());
 
-        let mut header = crypto.header.clone();
+        let mut header = read_header(dir.path()).unwrap();
         header.slots.push(header.slots[0].clone());
         fs::write(
             dir.path().join(Crypto::HEADER_FILE),
@@ -405,6 +403,51 @@ mod tests {
         .unwrap();
 
         assert!(Crypto::load("pw", dir.path()).is_err());
+    }
+
+    #[test]
+    fn open_rejects_a_header_modified_without_the_master_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let _ = volume(dir.path());
+        let identity = Identity::generate().unwrap();
+        let attacker = Identity::generate().unwrap();
+
+        let (mut header, master_key) = open(dir.path(), &Unlock::Password("pw")).unwrap();
+        header.slots.push(
+            recipient_slot(
+                &identity.public().unwrap(),
+                "alice",
+                &header.volume_id,
+                master_key.as_slice(),
+            )
+            .unwrap(),
+        );
+        write_header(dir.path(), &mut header, master_key.as_slice()).unwrap();
+
+        if let KeySlot::Recipient { kem_public_key, .. } = &mut header.slots[1] {
+            *kem_public_key = attacker.public().unwrap().kem_public_key;
+        }
+        fs::write(
+            dir.path().join(Crypto::HEADER_FILE),
+            bincode::serialize(&header).unwrap(),
+        )
+        .unwrap();
+
+        assert!(open(dir.path(), &Unlock::Password("pw")).is_err());
+    }
+
+    #[test]
+    fn a_header_write_leaves_an_index_write_in_flight_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let _ = volume(dir.path());
+        let in_flight = dir.path().join(crate::fs::INDEX_TMP);
+        fs::write(&in_flight, b"index in flight").unwrap();
+
+        let (mut header, master_key) = open(dir.path(), &Unlock::Password("pw")).unwrap();
+        write_header(dir.path(), &mut header, master_key.as_slice()).unwrap();
+
+        assert_eq!(fs::read(&in_flight).unwrap(), b"index in flight");
+        assert!(!dir.path().join(HEADER_TMP).exists());
     }
 
     #[test]
@@ -516,8 +559,8 @@ mod tests {
             t_cost: 2,
             p_cost: 1,
         };
-        let crypto = Crypto::init_with_params("pw", dir.path(), kdf).unwrap();
-        match &crypto.header.slots[0] {
+        Crypto::init_with_params("pw", dir.path(), kdf).unwrap();
+        match &read_header(dir.path()).unwrap().slots[0] {
             KeySlot::Password { kdf: stored, .. } => assert_eq!(*stored, kdf),
             other => panic!("unexpected slot {other:?}"),
         }

@@ -3,25 +3,25 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use fuser::{
-    FUSE_ROOT_ID, FileType, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty,
-    ReplyEntry, ReplyOpen, ReplyWrite, TimeOrNow,
+    Errno, FileHandle, FileType, FopenFlags, Generation, INodeNo, Owner, ReplyAttr, ReplyCreate,
+    ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyWrite, TimeOrNow,
 };
-use libc::{EEXIST, EINVAL, EIO, EISDIR, ENOENT, ENOTDIR, ENOTEMPTY};
+use libc::{EEXIST, EINVAL, EIO, ENOENT, ENOTDIR};
 use tracing::{error, warn};
 use zeroize::Zeroizing;
 
-use super::TTL;
 use super::blocks;
 use super::entry::{Entry, EntryKind, Timestamps, file_type};
 use super::inner::PqfsInner;
+use super::{ROOT_INO, TTL};
 use crate::crypto::Crypto;
 
 impl PqfsInner {
     pub(crate) fn lookup(&self, crypto: &Crypto, parent: u64, name: &OsStr, reply: ReplyEntry) {
         if let Some(entry) = self.find_child(crypto, parent, name).cloned() {
-            reply.entry(&TTL, &self.attr_for(&entry), 0);
+            reply.entry(&TTL, &self.attr_for(&entry), Generation(0));
         } else {
-            reply.error(ENOENT);
+            reply.error(Errno::ENOENT);
         }
     }
 
@@ -29,7 +29,7 @@ impl PqfsInner {
         if let Some(entry) = self.entries.get(&ino).cloned() {
             reply.attr(&TTL, &self.attr_for(&entry));
         } else {
-            reply.error(ENOENT);
+            reply.error(Errno::ENOENT);
         }
     }
 
@@ -40,7 +40,7 @@ impl PqfsInner {
         crypto: &Crypto,
         entry: &Entry,
         data_path: PathBuf,
-        offset: i64,
+        offset: u64,
         size: u32,
         reply: ReplyData,
     ) {
@@ -52,12 +52,11 @@ impl PqfsInner {
         let content_key = match decrypt_content_key(crypto, &entry.content_key, entry.ino) {
             Ok(v) => v,
             Err(code) => {
-                reply.error(code);
+                reply.error(Errno::from_i32(code));
                 return;
             }
         };
 
-        let offset = u64::try_from(offset).unwrap_or(0);
         match blocks::read_range(
             crypto,
             content_key.as_slice(),
@@ -69,7 +68,7 @@ impl PqfsInner {
             Ok(data) => reply.data(&data),
             Err(e) => {
                 error!("read error for inode {}: {}", entry.ino, e);
-                reply.error(EIO);
+                reply.error(Errno::EIO);
             }
         }
     }
@@ -78,12 +77,11 @@ impl PqfsInner {
         crypto: &Crypto,
         entry: &Entry,
         data_path: PathBuf,
-        offset: i64,
+        offset: u64,
         data: &[u8],
     ) -> Result<(Vec<u8>, u64), i32> {
         let content_key_enc = ensure_content_key(crypto, entry)?;
         let content_key = decrypt_content_key(crypto, &content_key_enc, entry.ino)?;
-        let offset = u64::try_from(offset).unwrap_or(0);
 
         match blocks::write_range(
             crypto,
@@ -123,40 +121,55 @@ impl PqfsInner {
         &self,
         crypto: &Crypto,
         ino: u64,
-        offset: i64,
+        offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        let Some(parent) = self.entries.get(&ino).cloned() else {
-            reply.error(ENOENT);
-            return;
+        let page = self.readdir_page(crypto, ino, offset, |ino, cookie, kind, name| {
+            reply.add(INodeNo(ino), cookie, kind, name)
+        });
+        match page {
+            Ok(()) => reply.ok(),
+            Err(code) => reply.error(Errno::from_i32(code)),
+        }
+    }
+
+    pub(crate) fn readdir_page(
+        &self,
+        crypto: &Crypto,
+        ino: u64,
+        offset: u64,
+        mut add: impl FnMut(u64, u64, FileType, &str) -> bool,
+    ) -> Result<(), i32> {
+        let Some(dir) = self.entries.get(&ino) else {
+            return Err(ENOENT);
         };
-        if !matches!(parent.kind, EntryKind::Dir) {
-            reply.error(ENOTDIR);
-            return;
+        if !matches!(dir.kind, EntryKind::Dir) {
+            return Err(ENOTDIR);
         }
 
-        let mut entries: Vec<(u64, FileType, String)> = vec![
-            (ino, FileType::Directory, ".".to_string()),
-            (parent.parent, FileType::Directory, "..".to_string()),
-        ];
-        for child in self.child_inodes(ino) {
-            let name = match crypto.decrypt_filename(&child.name_encrypted) {
-                Ok(n) => n,
-                Err(e) => {
+        for (cookie, dot_ino, name) in [(1, ino, "."), (2, dir.parent, "..")] {
+            if cookie > offset && add(dot_ino, cookie, FileType::Directory, name) {
+                return Ok(());
+            }
+        }
+
+        for child in self.child_inodes_after(ino, offset.saturating_sub(DOT_ENTRIES)) {
+            let name = crypto
+                .decrypt_filename(&child.name_encrypted)
+                .map_err(|e| {
                     error!("filename decryption error for inode {}: {}", child.ino, e);
-                    reply.error(EIO);
-                    return;
-                }
-            };
-            entries.push((child.ino, file_type(&child.kind), name));
-        }
-
-        for (i, (ino, kind, name)) in entries.into_iter().enumerate().skip(offset as usize) {
-            if reply.add(ino, (i + 1) as i64, kind, &name) {
+                    EIO
+                })?;
+            if add(
+                child.ino,
+                child.ino + DOT_ENTRIES,
+                file_type(&child.kind),
+                &name,
+            ) {
                 break;
             }
         }
-        reply.ok();
+        Ok(())
     }
 
     pub(crate) fn create(
@@ -165,10 +178,11 @@ impl PqfsInner {
         parent: u64,
         name: &OsStr,
         mode: u32,
+        owner: Owner,
         reply: ReplyCreate,
     ) {
         if self.find_child(crypto, parent, name).is_some() {
-            reply.error(EEXIST);
+            reply.error(Errno::EEXIST);
             return;
         }
 
@@ -179,7 +193,7 @@ impl PqfsInner {
             Ok(v) => v,
             Err(e) => {
                 error!("filename encryption error: {}", e);
-                reply.error(EIO);
+                reply.error(Errno::EIO);
                 return;
             }
         };
@@ -187,7 +201,7 @@ impl PqfsInner {
             Ok(v) => v,
             Err(e) => {
                 error!("content key encryption error: {}", e);
-                reply.error(EIO);
+                reply.error(Errno::EIO);
                 return;
             }
         };
@@ -199,9 +213,9 @@ impl PqfsInner {
             content_key,
             kind: EntryKind::File,
             size: 0,
-            perm: (mode as u16) & 0o777,
-            uid: unsafe { libc::getuid() },
-            gid: unsafe { libc::getgid() },
+            perm: perm_bits(mode),
+            uid: owner.uid,
+            gid: owner.gid,
             times: Timestamps::now(),
             link_target: Vec::new(),
         };
@@ -209,11 +223,17 @@ impl PqfsInner {
         self.insert_entry(entry.clone());
         if let Err(e) = self.save_index(crypto) {
             error!("index save error: {}", e);
-            reply.error(EIO);
+            reply.error(Errno::EIO);
             return;
         }
 
-        reply.created(&TTL, &self.attr_for(&entry), 0, 0, 0);
+        reply.created(
+            &TTL,
+            &self.attr_for(&entry),
+            Generation(0),
+            FileHandle(0),
+            FopenFlags::empty(),
+        );
     }
 
     pub(crate) fn mkdir(
@@ -222,10 +242,11 @@ impl PqfsInner {
         parent: u64,
         name: &OsStr,
         mode: u32,
+        owner: Owner,
         reply: ReplyEntry,
     ) {
         if self.find_child(crypto, parent, name).is_some() {
-            reply.error(EEXIST);
+            reply.error(Errno::EEXIST);
             return;
         }
 
@@ -236,7 +257,7 @@ impl PqfsInner {
             Ok(v) => v,
             Err(e) => {
                 error!("filename encryption error: {}", e);
-                reply.error(EIO);
+                reply.error(Errno::EIO);
                 return;
             }
         };
@@ -248,9 +269,9 @@ impl PqfsInner {
             content_key: Vec::new(),
             kind: EntryKind::Dir,
             size: 0,
-            perm: (mode as u16) & 0o777,
-            uid: unsafe { libc::getuid() },
-            gid: unsafe { libc::getgid() },
+            perm: perm_bits(mode),
+            uid: owner.uid,
+            gid: owner.gid,
             times: Timestamps::now(),
             link_target: Vec::new(),
         };
@@ -258,11 +279,11 @@ impl PqfsInner {
         self.insert_entry(entry.clone());
         if let Err(e) = self.save_index(crypto) {
             error!("index save error: {}", e);
-            reply.error(EIO);
+            reply.error(Errno::EIO);
             return;
         }
 
-        reply.entry(&TTL, &self.attr_for(&entry), 0);
+        reply.entry(&TTL, &self.attr_for(&entry), Generation(0));
     }
 
     pub(crate) fn symlink(
@@ -271,10 +292,11 @@ impl PqfsInner {
         parent: u64,
         name: &OsStr,
         target: &Path,
+        owner: Owner,
         reply: ReplyEntry,
     ) {
         if self.find_child(crypto, parent, name).is_some() {
-            reply.error(EEXIST);
+            reply.error(Errno::EEXIST);
             return;
         }
 
@@ -283,7 +305,7 @@ impl PqfsInner {
             Ok(v) => v,
             Err(e) => {
                 error!("link target encryption error: {}", e);
-                reply.error(EIO);
+                reply.error(Errno::EIO);
                 return;
             }
         };
@@ -295,7 +317,7 @@ impl PqfsInner {
             Ok(v) => v,
             Err(e) => {
                 error!("filename encryption error: {}", e);
-                reply.error(EIO);
+                reply.error(Errno::EIO);
                 return;
             }
         };
@@ -309,8 +331,8 @@ impl PqfsInner {
             kind: EntryKind::Symlink,
             size: target.len() as u64,
             perm: 0o777,
-            uid: unsafe { libc::getuid() },
-            gid: unsafe { libc::getgid() },
+            uid: owner.uid,
+            gid: owner.gid,
             times: Timestamps::now(),
             link_target,
         };
@@ -318,39 +340,39 @@ impl PqfsInner {
         self.insert_entry(entry.clone());
         if let Err(e) = self.save_index(crypto) {
             error!("index save error: {}", e);
-            reply.error(EIO);
+            reply.error(Errno::EIO);
             return;
         }
 
-        reply.entry(&TTL, &self.attr_for(&entry), 0);
+        reply.entry(&TTL, &self.attr_for(&entry), Generation(0));
     }
 
     pub(crate) fn readlink(&self, crypto: &Crypto, ino: u64, reply: ReplyData) {
         let Some(entry) = self.entries.get(&ino) else {
-            reply.error(ENOENT);
+            reply.error(Errno::ENOENT);
             return;
         };
         if !matches!(entry.kind, EntryKind::Symlink) {
-            reply.error(EINVAL);
+            reply.error(Errno::EINVAL);
             return;
         }
         match crypto.decrypt_filename(&entry.link_target) {
             Ok(target) => reply.data(target.as_bytes()),
             Err(e) => {
                 error!("link target decryption error for inode {}: {}", ino, e);
-                reply.error(EIO);
+                reply.error(Errno::EIO);
             }
         }
     }
 
     pub(crate) fn unlink(&mut self, crypto: &Crypto, parent: u64, name: &OsStr, reply: ReplyEmpty) {
         let Some(entry) = self.find_child(crypto, parent, name).cloned() else {
-            reply.error(ENOENT);
+            reply.error(Errno::ENOENT);
             return;
         };
 
         if matches!(entry.kind, EntryKind::Dir) {
-            reply.error(EISDIR);
+            reply.error(Errno::EISDIR);
             return;
         }
 
@@ -363,7 +385,7 @@ impl PqfsInner {
         }
         if let Err(e) = self.save_index(crypto) {
             error!("index save error: {}", e);
-            reply.error(EIO);
+            reply.error(Errno::EIO);
             return;
         }
         reply.ok();
@@ -371,22 +393,22 @@ impl PqfsInner {
 
     pub(crate) fn rmdir(&mut self, crypto: &Crypto, parent: u64, name: &OsStr, reply: ReplyEmpty) {
         let Some(entry) = self.find_child(crypto, parent, name).cloned() else {
-            reply.error(ENOENT);
+            reply.error(Errno::ENOENT);
             return;
         };
         if !matches!(entry.kind, EntryKind::Dir) {
-            reply.error(ENOTDIR);
+            reply.error(Errno::ENOTDIR);
             return;
         }
         if self.has_children(entry.ino) {
-            reply.error(ENOTEMPTY);
+            reply.error(Errno::ENOTEMPTY);
             return;
         }
 
         self.remove_entry(entry.ino);
         if let Err(e) = self.save_index(crypto) {
             error!("index save error: {}", e);
-            reply.error(EIO);
+            reply.error(Errno::EIO);
             return;
         }
         reply.ok();
@@ -406,12 +428,12 @@ impl PqfsInner {
         reply: ReplyAttr,
     ) {
         let Some(entry) = self.entries.get_mut(&ino) else {
-            reply.error(ENOENT);
+            reply.error(Errno::ENOENT);
             return;
         };
 
         if let Some(mode) = mode {
-            entry.perm = (mode as u16) & 0o777;
+            entry.perm = perm_bits(mode);
         }
         if let Some(uid) = uid {
             entry.uid = uid;
@@ -435,7 +457,7 @@ impl PqfsInner {
         let entry = entry.clone();
         if let Err(e) = self.save_index(crypto) {
             error!("index save error: {}", e);
-            reply.error(EIO);
+            reply.error(Errno::EIO);
             return;
         }
         reply.attr(&TTL, &self.attr_for(&entry));
@@ -443,7 +465,7 @@ impl PqfsInner {
 
     pub(crate) fn is_descendant_of(&self, mut ino: u64, ancestor: u64) -> bool {
         let mut hops = 0;
-        while ino != FUSE_ROOT_ID && hops < self.entries.len() + 1 {
+        while ino != ROOT_INO && hops < self.entries.len() + 1 {
             if ino == ancestor {
                 return true;
             }
@@ -456,6 +478,7 @@ impl PqfsInner {
         ino == ancestor
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn rename(
         &mut self,
         crypto: &Crypto,
@@ -463,27 +486,34 @@ impl PqfsInner {
         name: &OsStr,
         newparent: u64,
         newname: &OsStr,
+        flags: u32,
         reply: ReplyEmpty,
     ) {
         let Some(source) = self.find_child(crypto, parent, name).cloned() else {
-            reply.error(ENOENT);
+            reply.error(Errno::ENOENT);
             return;
         };
+
+        let target_exists = self.find_child(crypto, newparent, newname).is_some();
+        if let Some(code) = rename_flags_error(flags, target_exists) {
+            reply.error(Errno::from_i32(code));
+            return;
+        }
 
         match self.entries.get(&newparent) {
             Some(entry) if matches!(entry.kind, EntryKind::Dir) => {}
             Some(_) => {
-                reply.error(ENOTDIR);
+                reply.error(Errno::ENOTDIR);
                 return;
             }
             None => {
-                reply.error(ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         }
 
         if matches!(source.kind, EntryKind::Dir) && self.is_descendant_of(newparent, source.ino) {
-            reply.error(EINVAL);
+            reply.error(Errno::EINVAL);
             return;
         }
 
@@ -496,16 +526,16 @@ impl PqfsInner {
             ) {
                 (true, true) => {
                     if self.has_children(existing.ino) {
-                        reply.error(ENOTEMPTY);
+                        reply.error(Errno::ENOTEMPTY);
                         return;
                     }
                 }
                 (true, false) => {
-                    reply.error(ENOTDIR);
+                    reply.error(Errno::ENOTDIR);
                     return;
                 }
                 (false, true) => {
-                    reply.error(EISDIR);
+                    reply.error(Errno::EISDIR);
                     return;
                 }
                 (false, false) => {}
@@ -526,7 +556,7 @@ impl PqfsInner {
             Ok(v) => v,
             Err(e) => {
                 error!("filename encryption error: {}", e);
-                reply.error(EIO);
+                reply.error(Errno::EIO);
                 return;
             }
         };
@@ -535,7 +565,7 @@ impl PqfsInner {
 
         if let Err(e) = self.save_index(crypto) {
             error!("index save error: {}", e);
-            reply.error(EIO);
+            reply.error(Errno::EIO);
             return;
         }
         reply.ok();
@@ -543,9 +573,9 @@ impl PqfsInner {
 
     pub(crate) fn open(&self, ino: u64, reply: ReplyOpen) {
         if self.entries.contains_key(&ino) {
-            reply.opened(0, 0);
+            reply.opened(FileHandle(0), FopenFlags::empty());
         } else {
-            reply.error(ENOENT);
+            reply.error(Errno::ENOENT);
         }
     }
 
@@ -582,6 +612,22 @@ impl PqfsInner {
         }
         reply.written(written);
     }
+}
+
+const DOT_ENTRIES: u64 = 2;
+
+fn perm_bits(mode: u32) -> u16 {
+    (mode & 0o7777) as u16
+}
+
+fn rename_flags_error(flags: u32, target_exists: bool) -> Option<i32> {
+    if flags & !libc::RENAME_NOREPLACE != 0 {
+        return Some(EINVAL);
+    }
+    if flags & libc::RENAME_NOREPLACE != 0 && target_exists {
+        return Some(EEXIST);
+    }
+    None
 }
 
 fn ensure_content_key(crypto: &Crypto, entry: &Entry) -> Result<Vec<u8>, i32> {
@@ -657,7 +703,7 @@ mod tests {
             let inner = Arc::new(RwLock::new(inner));
             let lock = Arc::new(RwLock::new(()));
 
-            let handles: Vec<_> = [(0i64, b'A'), (4096i64, b'B')]
+            let handles: Vec<_> = [(0u64, b'A'), (4096u64, b'B')]
                 .into_iter()
                 .map(|(offset, byte)| {
                     let inner = Arc::clone(&inner);
@@ -707,19 +753,128 @@ mod tests {
         }
     }
 
+    fn named_file(inner: &mut PqfsInner, crypto: &Crypto, name: &str) -> u64 {
+        let ino = inner.allocate_ino();
+        inner.insert_entry(Entry {
+            ino,
+            parent: ROOT_INO,
+            name_hash: crypto.hash_filename(name),
+            name_encrypted: crypto.encrypt_filename(name).unwrap(),
+            content_key: Vec::new(),
+            kind: EntryKind::File,
+            size: 0,
+            perm: 0o644,
+            uid: 0,
+            gid: 0,
+            times: Timestamps::now(),
+            link_target: Vec::new(),
+        });
+        ino
+    }
+
+    fn readdir_page(
+        inner: &PqfsInner,
+        crypto: &Crypto,
+        offset: u64,
+        limit: usize,
+    ) -> Vec<(u64, String)> {
+        let mut out = Vec::new();
+        inner
+            .readdir_page(crypto, ROOT_INO, offset, |_, cookie, _, name| {
+                if out.len() == limit {
+                    return true;
+                }
+                out.push((cookie, name.to_string()));
+                false
+            })
+            .unwrap();
+        out
+    }
+
+    fn names(page: &[(u64, String)]) -> Vec<&str> {
+        page.iter().map(|(_, name)| name.as_str()).collect()
+    }
+
+    #[test]
+    fn readdir_resumes_after_entries_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let crypto = Crypto::init_for_tests("pw", dir.path()).unwrap();
+        let mut inner = PqfsInner::load(dir.path().to_path_buf(), &crypto).unwrap();
+        let inodes: Vec<u64> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|name| named_file(&mut inner, &crypto, name))
+            .collect();
+
+        let first = readdir_page(&inner, &crypto, 0, 3);
+        assert_eq!(names(&first), [".", "..", "a"]);
+
+        inner.remove_entry(inodes[0]);
+        inner.remove_entry(inodes[1]);
+        let rest = readdir_page(&inner, &crypto, first.last().unwrap().0, 100);
+        assert_eq!(names(&rest), ["c", "d", "e"]);
+    }
+
+    #[test]
+    fn readdir_pages_list_every_entry_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let crypto = Crypto::init_for_tests("pw", dir.path()).unwrap();
+        let mut inner = PqfsInner::load(dir.path().to_path_buf(), &crypto).unwrap();
+        for name in ["a", "b", "c"] {
+            named_file(&mut inner, &crypto, name);
+        }
+
+        let mut listed = Vec::new();
+        let mut offset = 0;
+        loop {
+            let page = readdir_page(&inner, &crypto, offset, 1);
+            let Some((cookie, _)) = page.last() else {
+                break;
+            };
+            offset = *cookie;
+            listed.extend(page);
+        }
+        assert_eq!(names(&listed), [".", "..", "a", "b", "c"]);
+    }
+
+    #[test]
+    fn perm_bits_keep_the_special_bits_and_drop_the_file_type() {
+        assert_eq!(perm_bits(0o100644), 0o644);
+        assert_eq!(perm_bits(0o041777), 0o1777);
+        assert_eq!(perm_bits(0o104755), 0o4755);
+        assert_eq!(perm_bits(0o102755), 0o2755);
+    }
+
+    #[test]
+    fn rename_flags_are_honoured() {
+        assert_eq!(rename_flags_error(0, true), None);
+        assert_eq!(rename_flags_error(libc::RENAME_NOREPLACE, false), None);
+        assert_eq!(
+            rename_flags_error(libc::RENAME_NOREPLACE, true),
+            Some(EEXIST)
+        );
+        assert_eq!(
+            rename_flags_error(libc::RENAME_EXCHANGE, false),
+            Some(EINVAL)
+        );
+        assert_eq!(
+            rename_flags_error(libc::RENAME_WHITEOUT, false),
+            Some(EINVAL)
+        );
+    }
+
     #[test]
     fn root_is_not_listed_as_its_own_child() {
         let dir = tempfile::tempdir().unwrap();
         let crypto = Crypto::init_for_tests("pw", dir.path()).unwrap();
         let inner = PqfsInner::load(dir.path().to_path_buf(), &crypto).unwrap();
 
-        let root = inner.entries.get(&fuser::FUSE_ROOT_ID).unwrap();
-        assert_eq!(root.parent, fuser::FUSE_ROOT_ID);
+        let root = inner.entries.get(&ROOT_INO).unwrap();
+        assert_eq!(root.parent, ROOT_INO);
 
         let children: Vec<_> = inner
             .entries
             .values()
-            .filter(|e| e.parent == fuser::FUSE_ROOT_ID && e.ino != fuser::FUSE_ROOT_ID)
+            .filter(|e| e.parent == ROOT_INO && e.ino != ROOT_INO)
             .collect();
         assert!(children.is_empty());
     }

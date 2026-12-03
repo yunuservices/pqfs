@@ -1,11 +1,6 @@
 # syntax=docker/dockerfile:1
 # Multi-stage build for pqfs.
-FROM rust:1.86-bookworm AS builder
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libfuse3-dev \
-    pkg-config \
-    && rm -rf /var/lib/apt/lists/*
+FROM rust:1.99-bookworm AS builder
 
 WORKDIR /usr/src/pqfs
 COPY Cargo.toml Cargo.lock ./
@@ -16,7 +11,6 @@ RUN cargo build --release
 FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libfuse3-3 \
     fuse3 \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
