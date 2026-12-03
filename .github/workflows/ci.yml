@@ -78,6 +78,27 @@ jobs:
       - name: Run cargo test
         run: cargo test --all-targets --no-default-features --features ${{ matrix.features }}
 
+  msrv:
+    name: MSRV (${{ matrix.features }})
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: "1.88.0"
+    strategy:
+      matrix:
+        features: [ml-kem-768, ml-kem-512, ml-kem-1024]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.88.0 --profile minimal
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run cargo check
+        run: cargo check --locked --all-targets --no-default-features --features ${{ matrix.features }}
+
   docker:
     name: Docker Smoke Test
     runs-on: ubuntu-latest
