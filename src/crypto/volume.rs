@@ -320,6 +320,21 @@ mod tests {
     }
 
     #[test]
+    fn a_volume_from_the_fixture_still_opens() {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/password-volume-v3");
+        let dir = tempfile::tempdir().unwrap();
+        for name in [Crypto::HEADER_FILE, "payload.bin"] {
+            fs::copy(fixture.join(name), dir.path().join(name)).unwrap();
+        }
+
+        let crypto = Crypto::load("pqfs-fixture", dir.path()).unwrap();
+        let payload = fs::read(dir.path().join("payload.bin")).unwrap();
+        assert_eq!(crypto.decrypt(&payload).unwrap(), b"pqfs fixture payload");
+        assert!(Crypto::load("wrong", dir.path()).is_err());
+    }
+
+    #[test]
     fn a_recipient_slot_opens_the_same_master_key() {
         let dir = tempfile::tempdir().unwrap();
         let crypto = volume(dir.path());
